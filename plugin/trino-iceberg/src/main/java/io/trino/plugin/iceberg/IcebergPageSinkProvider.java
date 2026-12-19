@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
 import io.airlift.units.DataSize;
 import io.trino.plugin.hive.SortingFileWriterConfig;
@@ -46,6 +47,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Maps.transformValues;
@@ -67,6 +70,7 @@ public class IcebergPageSinkProvider
     private final DataSize targetMaxFileSize;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
+    private final Optional<Executor> writerCloseExecutor;
 
     @Inject
     public IcebergPageSinkProvider(
@@ -78,7 +82,8 @@ public class IcebergPageSinkProvider
             SortingFileWriterConfig sortingFileWriterConfig,
             IcebergConfig icebergConfig,
             TypeManager typeManager,
-            PageSorter pageSorter)
+            PageSorter pageSorter,
+            @ForIcebergWriterClose ExecutorService writerCloseExecutor)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileNameProvider = requireNonNull(fileNameProvider, "fileNameProvider is null");
@@ -91,6 +96,13 @@ public class IcebergPageSinkProvider
         this.targetMaxFileSize = icebergConfig.getTargetMaxFileSize();
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
+        requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
+        if (icebergConfig.getWriterCloseParallelism() == 0) {
+            this.writerCloseExecutor = Optional.empty();
+        }
+        else {
+            this.writerCloseExecutor = Optional.of(new BoundedExecutor(writerCloseExecutor, icebergConfig.getWriterCloseParallelism()));
+        }
     }
 
     @Override
@@ -141,7 +153,8 @@ public class IcebergPageSinkProvider
                 sortingFileWriterMaxOpenFiles,
                 sortingFileWriterLocalStagingPath,
                 typeManager,
-                pageSorter);
+                pageSorter,
+                writerCloseExecutor);
     }
 
     @Override
@@ -179,7 +192,8 @@ public class IcebergPageSinkProvider
                         sortingFileWriterMaxOpenFiles,
                         sortingFileWriterLocalStagingPath,
                         typeManager,
-                        pageSorter);
+                        pageSorter,
+                        writerCloseExecutor);
             }
             case OPTIMIZE_MANIFESTS, DROP_EXTENDED_STATS, ROLLBACK_TO_SNAPSHOT, EXPIRE_SNAPSHOTS, REMOVE_ORPHAN_FILES, ADD_FILES, ADD_FILES_FROM_TABLE -> {
                 // handled via ConnectorMetadata.executeTableExecute

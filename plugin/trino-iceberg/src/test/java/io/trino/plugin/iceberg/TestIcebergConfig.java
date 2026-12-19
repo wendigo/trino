@@ -45,6 +45,7 @@ import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.HOURS;
 import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestIcebergConfig
 {
@@ -86,6 +87,7 @@ public class TestIcebergConfig
                 .setPlanningThreads(Integer.toString(Runtime.getRuntime().availableProcessors() * 2))
                 .setFileDeleteThreads(Integer.toString(Runtime.getRuntime().availableProcessors() * 2))
                 .setDeleteLoadingParallelism(Integer.toString(Runtime.getRuntime().availableProcessors() * 2))
+                .setWriterCloseParallelism(Integer.toString(Math.min(Runtime.getRuntime().availableProcessors() * 2, 32)))
                 .setAllowedExtraProperties(ImmutableList.of())
                 .setIncrementalRefreshEnabled(true)
                 .setMetadataCacheEnabled(true)
@@ -139,6 +141,7 @@ public class TestIcebergConfig
                 .put("iceberg.planning-threads", "42")
                 .put("iceberg.file-delete-threads", "42")
                 .put("iceberg.delete-loading.parallelism", "42")
+                .put("iceberg.writer-close.parallelism", "42")
                 .put("iceberg.allowed-extra-properties", "propX,propY")
                 .put("iceberg.incremental-refresh-enabled", "false")
                 .put("iceberg.materialized-views.refresh-max-snapshots-to-expire", "5")
@@ -188,6 +191,7 @@ public class TestIcebergConfig
                 .setPlanningThreads("42")
                 .setFileDeleteThreads("42")
                 .setDeleteLoadingParallelism("42")
+                .setWriterCloseParallelism("42")
                 .setAllowedExtraProperties(ImmutableList.of("propX", "propY"))
                 .setIncrementalRefreshEnabled(false)
                 .setMetadataCacheEnabled(false)
@@ -234,5 +238,10 @@ public class TestIcebergConfig
                 "minimumAssignedSplitWeight",
                 "must be less than or equal to 1",
                 MaxRatio.class);
+
+        assertValidates(new IcebergConfig().setWriterCloseParallelism("0"));
+        assertThatThrownBy(() -> new IcebergConfig().setWriterCloseParallelism("-1"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Thread count cannot be negative");
     }
 }

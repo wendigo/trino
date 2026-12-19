@@ -273,6 +273,12 @@ implementation is used:
     virtual threads, and always decoded on the split thread. Set to `0` to open
     deletes on split threads.
   - Double the number of processors on the worker node.
+* - `iceberg.writer-close.parallelism`
+  - Maximum number of file writers closed in parallel per catalog per node so
+    that final file flushes and uploads overlap across partitions without
+    blocking driver threads. Set to `0` to close writers synchronously on the
+    driver thread.
+  - Double the number of processors on the worker node, capped at `32`.
 * - `iceberg.bucket-execution`
   - Enable bucket-aware execution. This allows the engine to use physical
     bucketing information to optimize queries by reducing data exchanges.

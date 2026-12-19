@@ -102,6 +102,7 @@ public class IcebergConfig
     private int planningThreads = Runtime.getRuntime().availableProcessors() * 2;
     private int fileDeleteThreads = Runtime.getRuntime().availableProcessors() * 2;
     private int deleteLoadingParallelism = Runtime.getRuntime().availableProcessors() * 2;
+    private int writerCloseParallelism = Math.min(Runtime.getRuntime().availableProcessors() * 2, 32);
     private List<String> allowedExtraProperties = ImmutableList.of();
     private boolean incrementalRefreshEnabled = true;
     private int materializedViewRefreshMaxSnapshotsToExpire = 200;
@@ -603,6 +604,20 @@ public class IcebergConfig
     public IcebergConfig setDeleteLoadingParallelism(String deleteLoadingParallelism)
     {
         this.deleteLoadingParallelism = ThreadCountParser.DEFAULT.parse(deleteLoadingParallelism);
+        return this;
+    }
+
+    @Min(0)
+    public int getWriterCloseParallelism()
+    {
+        return writerCloseParallelism;
+    }
+
+    @Config("iceberg.writer-close.parallelism")
+    @ConfigDescription("Maximum number of file writers closed in parallel per catalog per node, or 0 to close them synchronously on the driver thread")
+    public IcebergConfig setWriterCloseParallelism(String writerCloseParallelism)
+    {
+        this.writerCloseParallelism = ThreadCountParser.DEFAULT.parse(writerCloseParallelism);
         return this;
     }
 

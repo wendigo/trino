@@ -49,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Verify.verify;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.wrappedBuffer;
@@ -187,7 +188,7 @@ public class IcebergMergeSink
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
-        List<Slice> fragments = new ArrayList<>(insertPageSink.finish().join());
+        List<Slice> fragments = new ArrayList<>(getFutureValue(insertPageSink.finish()));
         writtenBytes = insertPageSink.getCompletedBytes();
 
         if (formatVersion < 2) {
