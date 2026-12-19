@@ -65,6 +65,7 @@ import org.apache.iceberg.types.Types;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -129,6 +130,9 @@ public class IcebergPageSink
         implements ConnectorPageSink
 {
     private static final Logger LOG = Logger.get(IcebergPageSink.class);
+    // Bound concurrent mid-stream rollover closes per sink so memory stays bounded while overlapping
+    // the rolled-over file's final flush/commit with writes to the new file.
+    private static final int MAX_IN_FLIGHT_ROLLOVER_CLOSES = 2;
 
     private final int maxOpenWriters;
     private final Schema outputSchema;
@@ -166,6 +170,7 @@ public class IcebergPageSink
     private final List<RollbackAction> closedWriterRollbackActions = new ArrayList<>();
     @GuardedBy("closeLock")
     private final List<ClosingWriter> activeClosingWriters = new ArrayList<>();
+    private final List<ClosingWriter> pendingRolloverCloses = new ArrayList<>();
     private final Collection<Slice> commitTasks = new ArrayList<>();
     private final List<Boolean> activeWriters = new ArrayList<>();
     private final AtomicBoolean aborted = new AtomicBoolean();
@@ -328,8 +333,10 @@ public class IcebergPageSink
     @Override
     public CompletableFuture<?> appendPage(Page page)
     {
+        drainCompletedRollovers();
         writePage(page);
-        return NOT_BLOCKED;
+        drainCompletedRollovers();
+        return getRolloverBackpressureFuture();
     }
 
     @Override
@@ -347,17 +354,43 @@ public class IcebergPageSink
         }
 
         Executor executor = writerCloseExecutor.get();
-        List<ClosingWriter> closingWriters = new ArrayList<>();
+        List<WriteContext> writersToClose = new ArrayList<>();
         for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
             WriteContext writeContext = writers.get(writerIndex);
             if (writeContext != null) {
+                writersToClose.add(writeContext);
                 writers.set(writerIndex, null);
-                closingWriters.add(startAsyncClose(writeContext, executor));
             }
         }
         writers.clear();
         activeWriters.clear();
         currentOpenWriters = 0;
+
+        List<ClosingWriter> closingWriters = new ArrayList<>(pendingRolloverCloses.size() + writersToClose.size());
+        closingWriters.addAll(pendingRolloverCloses);
+        pendingRolloverCloses.clear();
+
+        boolean priorFailure = aborted.get();
+        for (ClosingWriter rollover : closingWriters) {
+            if (rollover.future().isCompletedExceptionally()) {
+                priorFailure = true;
+                aborted.set(true);
+                break;
+            }
+        }
+
+        if (priorFailure) {
+            synchronized (closeLock) {
+                for (WriteContext writeContext : writersToClose) {
+                    activeClosingWriters.add(new ClosingWriter(writeContext, completedFuture(null)));
+                }
+            }
+        }
+        else {
+            for (WriteContext writeContext : writersToClose) {
+                closingWriters.add(startAsyncClose(writeContext, executor));
+            }
+        }
 
         if (closingWriters.isEmpty()) {
             return completedFuture(ImmutableList.copyOf(commitTasks));
@@ -454,6 +487,7 @@ public class IcebergPageSink
             closedWriterRollbackActions.clear();
             activeClosingWriters.clear();
         }
+        pendingRolloverCloses.clear();
 
         RuntimeException error = null;
         for (RollbackAction rollbackAction : rollbackActions) {
@@ -680,7 +714,7 @@ public class IcebergPageSink
                 if (writer.getWrittenBytes() <= targetMaxFileSizeBytes) {
                     continue;
                 }
-                closeWriterSync(writerIndex);
+                rolloverWriter(writerIndex);
             }
 
             Optional<PartitionData> partitionData = getPartitionData(pagePartitioner.getColumns(), page, position);
@@ -739,6 +773,8 @@ public class IcebergPageSink
         }
 
         Executor executor = writerCloseExecutor.get();
+        drainCompletedRollovers();
+
         List<ClosingWriter> closingWriters = new ArrayList<>();
         for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
             WriteContext writeContext = writers.get(writerIndex);
@@ -776,6 +812,83 @@ public class IcebergPageSink
             throwIfUnchecked(failure);
             throw new RuntimeException(failure);
         }
+    }
+
+    private void rolloverWriter(int writerIndex)
+    {
+        if (writerCloseExecutor.isEmpty()) {
+            closeWriterSync(writerIndex);
+            return;
+        }
+
+        drainCompletedRollovers();
+        while (pendingRolloverCloses.size() >= MAX_IN_FLIGHT_ROLLOVER_CLOSES) {
+            awaitUninterruptibly(CompletableFuture.anyOf(
+                    pendingRolloverCloses.stream()
+                            .map(ClosingWriter::future)
+                            .toArray(CompletableFuture[]::new)));
+            drainCompletedRollovers();
+        }
+
+        WriteContext writeContext = writers.get(writerIndex);
+        if (writeContext == null) {
+            return;
+        }
+        writers.set(writerIndex, null);
+        currentOpenWriters--;
+        pendingRolloverCloses.add(startAsyncClose(writeContext, writerCloseExecutor.get()));
+    }
+
+    private void drainCompletedRollovers()
+    {
+        if (pendingRolloverCloses.isEmpty()) {
+            return;
+        }
+
+        Throwable failure = null;
+        Iterator<ClosingWriter> iterator = pendingRolloverCloses.iterator();
+        while (iterator.hasNext()) {
+            ClosingWriter closingWriter = iterator.next();
+            if (!closingWriter.future().isDone()) {
+                continue;
+            }
+            iterator.remove();
+            try {
+                Slice task = closingWriter.future().join();
+                if (task != null) {
+                    commitTasks.add(task);
+                }
+            }
+            catch (CompletionException e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                failure = combineThrowable(failure, cause);
+            }
+            catch (Throwable t) {
+                failure = combineThrowable(failure, t);
+            }
+            finally {
+                if (closingWriter.isCommitted()) {
+                    synchronized (closeLock) {
+                        activeClosingWriters.remove(closingWriter);
+                    }
+                }
+            }
+        }
+        if (failure != null) {
+            throwIfUnchecked(failure);
+            throw new RuntimeException(failure);
+        }
+    }
+
+    private CompletableFuture<?> getRolloverBackpressureFuture()
+    {
+        if (pendingRolloverCloses.size() < MAX_IN_FLIGHT_ROLLOVER_CLOSES) {
+            return NOT_BLOCKED;
+        }
+        return CompletableFuture.anyOf(
+                pendingRolloverCloses.stream()
+                        .map(ClosingWriter::future)
+                        .toArray(CompletableFuture[]::new));
     }
 
     private ClosingWriter startAsyncClose(WriteContext writeContext, Executor executor)

@@ -64,6 +64,7 @@ import java.util.function.Function;
 
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_CLOSE_ERROR;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
@@ -264,6 +265,117 @@ final class TestIcebergPageSink
         }
         finally {
             rawExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testAsyncRolloverOverlapAndBackpressure()
+            throws Exception
+    {
+        CountDownLatch writer0Committing = new CountDownLatch(1);
+        CountDownLatch releaseWriter0 = new CountDownLatch(1);
+        CountDownLatch writer1Committing = new CountDownLatch(1);
+        CountDownLatch releaseWriter1 = new CountDownLatch(1);
+
+        FakeFileWriterFactory writerFactory = new FakeFileWriterFactory(index -> new FakeIcebergFileWriter(
+                "writer-" + index,
+                200,
+                500,
+                50,
+                10,
+                () -> {
+                    if (index == 0) {
+                        writer0Committing.countDown();
+                        awaitLatch(releaseWriter0);
+                    }
+                    else if (index == 1) {
+                        writer1Committing.countDown();
+                        awaitLatch(releaseWriter1);
+                    }
+                }));
+
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-iceberg-sink-%s"));
+        try {
+            IcebergPageSink sink = createPageSink(PartitionSpec.unpartitioned(), writerFactory, DataSize.of(100, BYTE), Optional.of(executor));
+
+            // Page 1 opens writer 0 (200 bytes > 100B target)
+            assertThat(sink.appendPage(createPage(new long[] {1}, new long[] {10})).isDone()).isTrue();
+
+            // Page 2 triggers async rollover of writer 0 and opens writer 1 without blocking the driver
+            CompletableFuture<?> afterFirstRollover = sink.appendPage(createPage(new long[] {1}, new long[] {20}));
+            assertThat(afterFirstRollover.isDone()).isTrue();
+            assertThat(writer0Committing.await(5, SECONDS)).isTrue();
+            assertThat(sink.getMemoryUsage()).isEqualTo(1000L);
+
+            // Page 3 triggers rollover of writer 1 while writer 0 is still closing -> returns incomplete backpressure future
+            CompletableFuture<?> afterSecondRollover = sink.appendPage(createPage(new long[] {1}, new long[] {30}));
+            assertThat(afterSecondRollover.isDone()).isFalse();
+            assertThat(writer1Committing.await(5, SECONDS)).isTrue();
+
+            releaseWriter0.countDown();
+            afterSecondRollover.get(5, SECONDS);
+
+            CompletableFuture<Collection<Slice>> finishFuture = sink.finish();
+            assertThat(finishFuture.isDone()).isFalse();
+            releaseWriter1.countDown();
+
+            Collection<Slice> tasks = finishFuture.get(5, SECONDS);
+            assertThat(tasks).hasSize(3);
+            assertThat(sink.getCompletedBytes()).isEqualTo(3 * (200L + 50L));
+            assertThat(sink.getValidationCpuNanos()).isEqualTo(30L);
+            assertThat(sink.getMemoryUsage()).isZero();
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testRolloverFailurePropagatesAndRollsBackOpenWriters()
+            throws Exception
+    {
+        CountDownLatch allowWriter0Failure = new CountDownLatch(1);
+        CountDownLatch writer0Failed = new CountDownLatch(1);
+        FakeFileWriterFactory writerFactory = new FakeFileWriterFactory(index -> new FakeIcebergFileWriter(
+                "writer-" + index,
+                200,
+                500,
+                50,
+                0,
+                () -> {
+                    if (index == 0) {
+                        awaitLatch(allowWriter0Failure);
+                        try {
+                            throw new TrinoException(ICEBERG_WRITER_CLOSE_ERROR, "Rollover commit failed");
+                        }
+                        finally {
+                            writer0Failed.countDown();
+                        }
+                    }
+                }));
+
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-iceberg-sink-%s"));
+        try {
+            IcebergPageSink sink = createPageSink(PartitionSpec.unpartitioned(), writerFactory, DataSize.of(100, BYTE), Optional.of(executor));
+            sink.appendPage(createPage(new long[] {1}, new long[] {10}));
+            sink.appendPage(createPage(new long[] {1}, new long[] {20}));
+            allowWriter0Failure.countDown();
+            assertThat(writer0Failed.await(5, SECONDS)).isTrue();
+
+            CompletableFuture<Collection<Slice>> finishFuture = sink.finish();
+            assertThatThrownBy(() -> getFutureValue(finishFuture))
+                    .isInstanceOf(TrinoException.class)
+                    .hasMessage("Rollover commit failed");
+
+            sink.abort();
+            List<FakeIcebergFileWriter> writers = writerFactory.createdWriters();
+            assertThat(writers).hasSize(2);
+            assertThat(writers.get(0).writerRollbackCount()).isEqualTo(1);
+            assertThat(writers.get(1).commitCalled()).isFalse();
+            assertThat(writers.get(1).writerRollbackCount()).isEqualTo(1);
+        }
+        finally {
+            executor.shutdownNow();
         }
     }
 
