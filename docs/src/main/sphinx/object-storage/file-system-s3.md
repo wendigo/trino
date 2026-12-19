@@ -82,11 +82,17 @@ support:
 * - `s3.streaming.part-size`
   - Part size for S3 streaming upload. Values between `5MB` and `256MB` are
     valid. Defaults to `32MB`.
+* - `s3.streaming.max-concurrent-uploads`
+  - Maximum number of concurrent multipart part uploads per S3 output stream.
+    Defaults to `2`.
 * - `s3.requester-pays`
   - Switch to activate billing transfer cost to the requester. Defaults to
     `false`.
 * - `s3.max-connections`
   - Maximum number of connections to S3.  Defaults to `500`.
+* - `s3.connection-acquisition-timeout`
+  - Maximum time [duration](prop-type-duration) allowed to acquire a connection
+    from the connection pool before timing out.
 * - `s3.connection-ttl`
   - Maximum time [duration](prop-type-duration) allowed to reuse connections in
     the connection pool before being replaced.

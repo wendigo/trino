@@ -188,8 +188,10 @@ public class S3FileSystemConfig
     private S3AuthType authType = S3AuthType.DEFAULT;
     private SignerType signerType;
     private DataSize streamingPartSize = DataSize.of(32, MEGABYTE);
+    private int streamingMaxConcurrentUploads = 2;
     private boolean requesterPays;
     private Integer maxConnections = 500;
+    private Duration connectionAcquisitionTimeout;
     private Duration connectionTtl;
     private Duration connectionMaxIdleTime;
     private Duration socketConnectTimeout;
@@ -581,6 +583,20 @@ public class S3FileSystemConfig
         return this;
     }
 
+    @Min(1)
+    public int getStreamingMaxConcurrentUploads()
+    {
+        return streamingMaxConcurrentUploads;
+    }
+
+    @Config("s3.streaming.max-concurrent-uploads")
+    @ConfigDescription("Maximum number of concurrent multipart part uploads per S3 output stream")
+    public S3FileSystemConfig setStreamingMaxConcurrentUploads(int streamingMaxConcurrentUploads)
+    {
+        this.streamingMaxConcurrentUploads = streamingMaxConcurrentUploads;
+        return this;
+    }
+
     public boolean isRequesterPays()
     {
         return requesterPays;
@@ -603,6 +619,19 @@ public class S3FileSystemConfig
     public S3FileSystemConfig setMaxConnections(Integer maxConnections)
     {
         this.maxConnections = maxConnections;
+        return this;
+    }
+
+    public Optional<@MinDuration("1ms") Duration> getConnectionAcquisitionTimeout()
+    {
+        return Optional.ofNullable(connectionAcquisitionTimeout);
+    }
+
+    @Config("s3.connection-acquisition-timeout")
+    @ConfigDescription("Maximum time allowed to acquire a connection from the connection pool before timing out")
+    public S3FileSystemConfig setConnectionAcquisitionTimeout(Duration connectionAcquisitionTimeout)
+    {
+        this.connectionAcquisitionTimeout = connectionAcquisitionTimeout;
         return this;
     }
 

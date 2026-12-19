@@ -16,6 +16,7 @@ package io.trino.filesystem.s3;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Closer;
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.instrumentation.awssdk.v2_2.AwsSdkTelemetry;
 import io.trino.filesystem.Location;
@@ -67,6 +68,7 @@ import static io.trino.filesystem.s3.S3FileSystemConfig.RetryMode.getRetryStrate
 import static io.trino.filesystem.s3.S3FileSystemUtils.createS3PreSigner;
 import static io.trino.filesystem.s3.S3FileSystemUtils.createStaticCredentialsProvider;
 import static io.trino.filesystem.s3.S3FileSystemUtils.createStsClient;
+import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -80,7 +82,8 @@ final class S3FileSystemLoader
     private final S3ClientFactory clientFactory;
     private final S3PresignerSettings presignerSettings;
     private final S3Context context;
-    private final ExecutorService uploadExecutor = newCachedThreadPool(daemonThreadsNamed("s3-upload-%s"));
+    private final ExecutorService uploadExecutorService = newCachedThreadPool(daemonThreadsNamed("s3-upload-%s"));
+    private final Executor uploadExecutor;
     private final ExecutorService dnsRefreshExecutor = newCachedThreadPool(daemonThreadsNamed("s3-dns-refresh-%s"));
     private final Map<Optional<S3SecurityMappingResult>, S3Client> clients = new ConcurrentHashMap<>();
     private final Map<Optional<S3SecurityMappingResult>, S3ObjectPresigner> preSigners = new ConcurrentHashMap<>();
@@ -108,6 +111,7 @@ final class S3FileSystemLoader
         this.presignerSettings = new S3PresignerSettings(config);
         this.context = new S3Context(
                 toIntExact(config.getStreamingPartSize().toBytes()),
+                config.getStreamingMaxConcurrentUploads(),
                 config.isRequesterPays(),
                 S3SseContext.of(
                         config.getSseType(),
@@ -117,6 +121,11 @@ final class S3FileSystemLoader
                 config.getStorageClass(),
                 config.getCannedAcl(),
                 config.getChecksumAlgorithm());
+        // Cap concurrent background multipart uploads relative to s3.max-connections so bursts of concurrent
+        // streams queue cleanly instead of exhausting the HTTP pool and starving reads or metadata calls.
+        int maxConnections = config.getMaxConnections();
+        int maxUploadConcurrency = max(1, maxConnections - max(1, maxConnections / 4));
+        this.uploadExecutor = new BoundedExecutor(uploadExecutorService, maxUploadConcurrency);
     }
 
     @Override
@@ -164,7 +173,7 @@ final class S3FileSystemLoader
         try (Closer closer = Closer.create()) {
             closer.register(dnsRefreshExecutor::shutdownNow);
             closer.register(httpClient::close);
-            closer.register(uploadExecutor::shutdownNow);
+            closer.register(uploadExecutorService::shutdownNow);
             preSigners.values().forEach(preSigner -> closer.register(preSigner::close));
         }
         catch (IOException e) {
@@ -330,6 +339,7 @@ final class S3FileSystemLoader
                 .expectContinueEnabled(config.isExpectContinueEnabled());
 
         CachingDnsResolver.create(dnsRefreshExecutor).ifPresent(client::dnsResolver);
+        config.getConnectionAcquisitionTimeout().ifPresent(timeout -> client.connectionAcquisitionTimeout(timeout.toJavaTime()));
         config.getConnectionTtl().ifPresent(ttl -> client.connectionTimeToLive(ttl.toJavaTime()));
         config.getConnectionMaxIdleTime().ifPresent(time -> client.connectionMaxIdleTime(time.toJavaTime()));
         config.getSocketConnectTimeout().ifPresent(timeout -> client.connectionTimeout(timeout.toJavaTime()));

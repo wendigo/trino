@@ -17,12 +17,14 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.airlift.units.MinDuration;
 import io.trino.filesystem.s3.S3FileSystemConfig.ObjectCannedAcl;
 import io.trino.filesystem.s3.S3FileSystemConfig.S3AuthType;
 import io.trino.filesystem.s3.S3FileSystemConfig.S3ChecksumAlgorithm;
 import io.trino.filesystem.s3.S3FileSystemConfig.S3SseType;
 import io.trino.filesystem.s3.S3FileSystemConfig.StorageClassType;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Min;
 import org.junit.jupiter.api.Test;
 
 import java.util.Map;
@@ -72,8 +74,10 @@ public class TestS3FileSystemConfig
                 .setAuthType(S3AuthType.DEFAULT)
                 .setSseCustomerKey(null)
                 .setStreamingPartSize(DataSize.of(32, MEGABYTE))
+                .setStreamingMaxConcurrentUploads(2)
                 .setRequesterPays(false)
                 .setMaxConnections(500)
+                .setConnectionAcquisitionTimeout(null)
                 .setConnectionTtl(null)
                 .setConnectionMaxIdleTime(null)
                 .setSocketConnectTimeout(null)
@@ -108,8 +112,10 @@ public class TestS3FileSystemConfig
                 .put("s3.sse.kms-key-id", "mykey")
                 .put("s3.sse.customer-key", "customerKey")
                 .put("s3.streaming.part-size", "42MB")
+                .put("s3.streaming.max-concurrent-uploads", "4")
                 .put("s3.requester-pays", "true")
                 .put("s3.max-connections", "42")
+                .put("s3.connection-acquisition-timeout", "5m")
                 .put("s3.connection-ttl", "1m")
                 .put("s3.connection-max-idle-time", "2m")
                 .put("s3.socket-connect-timeout", "3m")
@@ -140,6 +146,7 @@ public class TestS3FileSystemConfig
                 .setCannedAcl(ObjectCannedAcl.BUCKET_OWNER_FULL_CONTROL)
                 .setChecksumAlgorithm(S3ChecksumAlgorithm.CRC32C)
                 .setStreamingPartSize(DataSize.of(42, MEGABYTE))
+                .setStreamingMaxConcurrentUploads(4)
                 .setRetryMode(STANDARD)
                 .setMaxErrorRetries(12)
                 .setSseType(S3SseType.KMS)
@@ -147,6 +154,7 @@ public class TestS3FileSystemConfig
                 .setSseCustomerKey("customerKey")
                 .setRequesterPays(true)
                 .setMaxConnections(42)
+                .setConnectionAcquisitionTimeout(new Duration(5, MINUTES))
                 .setConnectionTtl(new Duration(1, MINUTES))
                 .setConnectionMaxIdleTime(new Duration(2, MINUTES))
                 .setSocketConnectTimeout(new Duration(3, MINUTES))
@@ -384,5 +392,21 @@ public class TestS3FileSystemConfig
                         .setExternalId("external-id")
                         .setStsEndpoint("sts.example.com")
                         .setStsRegion("us-west-2"));
+    }
+
+    @Test
+    public void testStreamingMaxConcurrentUploadsValidation()
+    {
+        assertValidates(new S3FileSystemConfig().setStreamingMaxConcurrentUploads(1));
+        assertFailsValidation(
+                new S3FileSystemConfig().setStreamingMaxConcurrentUploads(0),
+                "streamingMaxConcurrentUploads",
+                "must be greater than or equal to 1",
+                Min.class);
+        assertFailsValidation(
+                new S3FileSystemConfig().setConnectionAcquisitionTimeout(Duration.valueOf("0ms")),
+                "connectionAcquisitionTimeout",
+                "must be greater than or equal to 1ms",
+                MinDuration.class);
     }
 }
