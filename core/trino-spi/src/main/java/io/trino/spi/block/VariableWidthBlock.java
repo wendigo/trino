@@ -16,8 +16,10 @@ package io.trino.spi.block;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
+import io.airlift.slice.XxHash64;
 import jakarta.annotation.Nullable;
 
+import java.util.Arrays;
 import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
@@ -34,6 +36,7 @@ import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.BlockUtil.compactOffsets;
 import static io.trino.spi.block.BlockUtil.compactSlice;
 import static io.trino.spi.block.BlockUtil.copyOffsetsAndAppendNull;
+import static java.lang.Math.min;
 
 public final class VariableWidthBlock
         implements ValueBlock
@@ -158,6 +161,74 @@ public final class VariableWidthBlock
         int offset = offsets[position + arrayOffset];
         int length = offsets[position + 1 + arrayOffset] - offset;
         return slice.slice(offset, length);
+    }
+
+    /// Compares the value at `position` with the value at `otherPosition` of `other`, byte by byte as unsigned
+    /// bytes, as [Slice#compareTo] does. The values are read in place.
+    public int compareValue(int position, VariableWidthBlock other, int otherPosition)
+    {
+        checkValidPosition(otherPosition, other.positionCount);
+        int otherStart = other.offsets[otherPosition + other.arrayOffset];
+        int otherLength = other.offsets[otherPosition + 1 + other.arrayOffset] - otherStart;
+        return compareValue(position, other.slice.byteArray(), other.slice.byteArrayOffset() + otherStart, otherLength);
+    }
+
+    /// Compares the value at `position` with `otherLength` bytes of `otherBytes` from `otherOffset`.
+    public int compareValue(int position, byte[] otherBytes, int otherOffset, int otherLength)
+    {
+        checkValidPosition(position, positionCount);
+        int start = offsets[position + arrayOffset];
+        int length = offsets[position + 1 + arrayOffset] - start;
+        byte[] bytes = slice.byteArray();
+        start += slice.byteArrayOffset();
+
+        // values that differ in the first byte are told apart here, which is cheaper than setting up a comparison of ranges
+        int minLength = min(length, otherLength);
+        if (minLength == 0) {
+            return length - otherLength;
+        }
+        int difference = (bytes[start] & 0xFF) - (otherBytes[otherOffset] & 0xFF);
+        if (difference != 0) {
+            return difference;
+        }
+        return Arrays.compareUnsigned(bytes, start + 1, start + length, otherBytes, otherOffset + 1, otherOffset + otherLength);
+    }
+
+    /// Returns whether the value at `position` has the same bytes as the value at `otherPosition` of `other`.
+    public boolean valueEquals(int position, VariableWidthBlock other, int otherPosition)
+    {
+        checkValidPosition(otherPosition, other.positionCount);
+        int otherStart = other.offsets[otherPosition + other.arrayOffset];
+        int otherLength = other.offsets[otherPosition + 1 + other.arrayOffset] - otherStart;
+        return valueEquals(position, other.slice.byteArray(), other.slice.byteArrayOffset() + otherStart, otherLength);
+    }
+
+    /// Returns whether the value at `position` has the same bytes as `otherLength` bytes of `otherBytes` from `otherOffset`.
+    public boolean valueEquals(int position, byte[] otherBytes, int otherOffset, int otherLength)
+    {
+        checkValidPosition(position, positionCount);
+        int start = offsets[position + arrayOffset];
+        if (offsets[position + 1 + arrayOffset] - start != otherLength) {
+            return false;
+        }
+        start += slice.byteArrayOffset();
+        return Arrays.equals(slice.byteArray(), start, start + otherLength, otherBytes, otherOffset, otherOffset + otherLength);
+    }
+
+    /// Returns the [XxHash64] of the value at `position`.
+    public long valueHash(int position)
+    {
+        checkValidPosition(position, positionCount);
+        int start = offsets[position + arrayOffset];
+        return XxHash64.hash(slice.byteArray(), slice.byteArrayOffset() + start, offsets[position + 1 + arrayOffset] - start);
+    }
+
+    /// Copies the value at `position` to `target` from `targetOffset`.
+    public void copyValue(int position, byte[] target, int targetOffset)
+    {
+        checkValidPosition(position, positionCount);
+        int start = offsets[position + arrayOffset];
+        System.arraycopy(slice.byteArray(), slice.byteArrayOffset() + start, target, targetOffset, offsets[position + 1 + arrayOffset] - start);
     }
 
     @Override
