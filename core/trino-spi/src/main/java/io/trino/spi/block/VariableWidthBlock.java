@@ -14,7 +14,6 @@
 package io.trino.spi.block;
 
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
 import io.airlift.slice.XxHash64;
 import jakarta.annotation.Nullable;
@@ -29,13 +28,16 @@ import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.spi.block.Bitmap.checkBitRange;
 import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
-import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.BlockUtil.checkArrayRange;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.BlockUtil.compactOffsets;
 import static io.trino.spi.block.BlockUtil.compactSlice;
 import static io.trino.spi.block.BlockUtil.copyOffsetsAndAppendNull;
+import static io.trino.spi.block.VariableWidthBlockBuilder.COPY_VALUES_IN_CHUNKS;
+import static io.trino.spi.block.VariableWidthBlockBuilder.copyValues;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 
 public final class VariableWidthBlock
@@ -277,41 +279,26 @@ public final class VariableWidthBlock
         }
 
         int[] newOffsets = new int[length + 1];
-        int finalLength = 0;
+        int totalSize = 0;
+        int maxLength = 0;
         for (int i = 0; i < length; i++) {
             int position = positions[offset + i];
-            finalLength += getSliceLength(position);
-            newOffsets[i + 1] = finalLength;
+            checkValidPosition(position, positionCount);
+            int valueLength = offsets[position + 1 + arrayOffset] - offsets[position + arrayOffset];
+            totalSize += valueLength;
+            maxLength = max(maxLength, valueLength);
+            newOffsets[i + 1] = totalSize;
         }
 
-        SliceOutput newSlice = Slices.allocate(finalLength).getOutput();
+        byte[] newBytes = new byte[totalSize];
+        copyValues(slice.byteArray(), slice.byteArrayOffset(), offsets, arrayOffset, positions, offset, length, newBytes, newOffsets, 0, totalSize, maxLength, COPY_VALUES_IN_CHUNKS);
+
         long[] newValueIsValid = null;
-        int firstPosition = positions[offset];
         if (valueIsValid != null) {
             newValueIsValid = new long[Bitmap.wordsForBits(length)];
-            if (Bitmap.isSet(valueIsValid, arrayOffset, firstPosition)) {
-                set(newValueIsValid, 0, 0);
-            }
+            copyBits(valueIsValid, arrayOffset, positions, offset, newValueIsValid, 0, length);
         }
-        int currentStart = getPositionOffset(firstPosition);
-        int currentEnd = getPositionOffset(firstPosition + 1);
-        for (int i = 1; i < length; i++) {
-            int position = positions[offset + i];
-            if (valueIsValid != null && Bitmap.isSet(valueIsValid, arrayOffset, position)) {
-                set(newValueIsValid, 0, i);
-            }
-            // Null positions must have valid offsets for getSliceLength to work correctly on the next non-null position
-            int currentOffset = getPositionOffset(position);
-            if (currentOffset != currentEnd) {
-                // Copy last continuous range of bytes and update currentStart to start new range
-                newSlice.writeBytes(slice, currentStart, currentEnd - currentStart);
-                currentStart = currentOffset;
-            }
-            currentEnd = getPositionOffset(position + 1);
-        }
-        // Copy last range of bytes
-        newSlice.writeBytes(slice, currentStart, currentEnd - currentStart);
-        return new VariableWidthBlock(0, length, newSlice.slice(), newOffsets, Bitmap.hasUnsetBit(newValueIsValid, 0, length) ? newValueIsValid : null);
+        return new VariableWidthBlock(0, length, Slices.wrappedBuffer(newBytes), newOffsets, Bitmap.hasUnsetBit(newValueIsValid, 0, length) ? newValueIsValid : null);
     }
 
     @Override

@@ -25,7 +25,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
@@ -65,6 +67,69 @@ public class TestVariableWidthBlock
         assertBlockFilteredPositions(expectedValues, blockBuilder.build());
         assertBlockFilteredPositions(expectedValues, blockBuilder.build(), 1, 2, 3, 7, 8, 9, 10, 11, 50);
         assertBlockFilteredPositions(expectedValues, blockBuilder.build(), 7, 6, 6, 50, 11, 50);
+    }
+
+    @Test
+    public void testCopyPositionsOfVariousLengths()
+    {
+        Random random = new Random(5527);
+        // lengths around the sizes of the chunks that values are copied in
+        for (int maxLength : new int[] {0, 12, 16, 17, 32, 33, 64, 65, 300}) {
+            for (int nullPercent : new int[] {0, 10, 100}) {
+                Slice[] values = new Slice[500];
+                for (int i = 0; i < values.length; i++) {
+                    if (random.nextInt(100) >= nullPercent) {
+                        byte[] bytes = new byte[random.nextInt(maxLength + 1)];
+                        random.nextBytes(bytes);
+                        values[i] = Slices.wrappedBuffer(bytes);
+                    }
+                }
+                VariableWidthBlock built = (VariableWidthBlock) createBlockBuilderWithValues(values).buildValueBlock();
+                // a block with no bytes after its values, the same values in the middle of an array, and a region
+                VariableWidthBlock compact = built.copyRegion(0, values.length);
+                Slice padded = Slices.allocate(compact.getRawSlice().length() + 200);
+                padded.setBytes(13, compact.getRawSlice());
+                VariableWidthBlock inArray = new VariableWidthBlock(values.length, padded.slice(13, compact.getRawSlice().length()), compact.getRawOffsets(), Optional.ofNullable(compact.getRawValueIsValid()));
+
+                assertCopyPositions(compact, values, random);
+                assertCopyPositions(inArray, values, random);
+                assertCopyPositions(inArray.getRegion(100, 300), copyOfRange(values, 100, 400), random);
+            }
+        }
+    }
+
+    private static void assertCopyPositions(VariableWidthBlock block, Slice[] values, Random random)
+    {
+        int positionCount = block.getPositionCount();
+        int[] all = IntStream.range(0, positionCount).toArray();
+        // positions in no order with repeats, a sparse and a dense selection in increasing order, and all positions
+        int[] unordered = random.ints(400, 0, positionCount).toArray();
+        int[] sparse = IntStream.range(0, positionCount).filter(_ -> random.nextInt(10) == 0).toArray();
+        int[] dense = IntStream.range(0, positionCount).filter(_ -> random.nextInt(50) != 0).toArray();
+        // the last positions, whose values are at the end of the array
+        int[] last = {positionCount - 1, positionCount - 2, positionCount - 1};
+
+        for (int[] positions : List.of(all, unordered, sparse, dense, last)) {
+            // positions in the middle of an array
+            int[] offsetPositions = new int[positions.length + 5];
+            System.arraycopy(positions, 0, offsetPositions, 3, positions.length);
+            VariableWidthBlock copy = block.copyPositions(offsetPositions, 3, positions.length);
+
+            assertThat(copy.getPositionCount()).isEqualTo(positions.length);
+            boolean hasNull = false;
+            for (int i = 0; i < positions.length; i++) {
+                Slice expected = values[positions[i]];
+                assertThat(copy.isNull(i)).isEqualTo(expected == null);
+                assertThat(copy.getSlice(i)).isEqualTo(expected == null ? EMPTY_SLICE : expected);
+                hasNull |= expected == null;
+            }
+            assertThat(copy.mayHaveNull()).isEqualTo(hasNull);
+            assertThat(copy.getRawSlice().length()).isEqualTo(copy.getRawOffsets()[positions.length]);
+        }
+
+        assertThatThrownBy(() -> block.copyPositions(new int[] {0, positionCount}, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> block.copyPositions(new int[] {-1}, 0, 1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> block.copyPositions(new int[] {0}, 0, 2)).isInstanceOf(IndexOutOfBoundsException.class);
     }
 
     @Test

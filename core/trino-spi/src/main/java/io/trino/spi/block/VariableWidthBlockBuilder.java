@@ -58,7 +58,7 @@ public class VariableWidthBlockBuilder
     // the most bytes that are copied in chunks for a value when no value is longer than that
     private static final int MAX_COPIED_LONG_BYTES = 16 * CHUNK_SIZE;
     // where the JVM would emulate 128-bit vectors, copying in chunks is slower than copying the bytes of the values
-    private static final boolean COPY_VALUES_IN_CHUNKS = ByteVector.SPECIES_PREFERRED.vectorBitSize() >= CHUNK.vectorBitSize();
+    static final boolean COPY_VALUES_IN_CHUNKS = ByteVector.SPECIES_PREFERRED.vectorBitSize() >= CHUNK.vectorBitSize();
 
     private final BlockBuilderStatus blockBuilderStatus;
 
