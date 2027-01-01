@@ -57,12 +57,14 @@ import io.trino.sql.gen.IsolatedClass;
 import org.junit.jupiter.api.Test;
 
 import java.lang.constant.ClassDesc;
+import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -90,6 +92,7 @@ import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.util.Reflection.methodHandle;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static io.trino.util.StructuralTestUtil.sqlMapOf;
 import static io.trino.util.StructuralTestUtil.sqlRowOf;
@@ -1126,6 +1129,54 @@ public class TestStateCompiler
         // method takes only another state, to combine, can be flat
         assertThat(StateCompiler.generateStateFactory(VarianceState.class)).isNotInstanceOf(FlatStateFactory.class);
         assertThat(StateCompiler.generateStateFactory(NullableLongState.class)).isInstanceOf(FlatStateFactory.class);
+    }
+
+    // a row input function does to a view what the input function does to a state, for every type of field, and a function
+    // that passes its state on, where the view would escape, has none
+    @Test
+    public void testRowInputFunction()
+            throws Throwable
+    {
+        FlatStateFactory<?> factory = (FlatStateFactory<?>) StateCompiler.generateStateFactory(TestFlatState.class);
+        MethodHandle inputFunction = methodHandle(TestStateCompiler.class, "updateEveryField", TestFlatState.class, long.class);
+        MethodHandle rowInputFunction = factory.withInputFunction(inputFunction, UnaryOperator.identity()).rowInputFunction().orElseThrow();
+        assertThat(rowInputFunction.type()).isEqualTo(inputFunction.type());
+
+        // the second placement is at offsets other than zero
+        FlatAggregationStateLayout layout = FlatAggregationStateLayout.create(nCopies(2, factory)).orElseThrow();
+        FlatStateRows rows = layout.createRows();
+        GroupedAccumulatorState flatState = layout.createStates(rows).getLast();
+        flatState.ensureCapacity(3);
+        TestFlatState view = (TestFlatState) view(factory.viewClass(), layout.placements().getLast(), rows, 1, flatState);
+        TestFlatState expected = (TestFlatState) factory.createSingleState();
+        for (long value : new long[] {5, -300, Long.MAX_VALUE}) {
+            rowInputFunction.invokeExact(view, value);
+            inputFunction.invokeExact(expected, value);
+            assertThat(view.getLong()).isEqualTo(expected.getLong());
+            assertThat(view.getDouble()).isEqualTo(expected.getDouble());
+            assertThat(view.getInt()).isEqualTo(expected.getInt());
+            assertThat(view.getByte()).isEqualTo(expected.getByte());
+            assertThat(view.isFlag()).isEqualTo(expected.isFlag());
+        }
+
+        MethodHandle escaping = methodHandle(TestStateCompiler.class, "passState", TestFlatState.class, long.class);
+        assertThat(factory.withInputFunction(escaping, UnaryOperator.identity()).rowInputFunction()).isEmpty();
+    }
+
+    public static void updateEveryField(TestFlatState state, long value)
+    {
+        state.setLong(state.getLong() + value);
+        state.setDouble(state.getDouble() - value);
+        for (int i = 0; i < 3; i++) {
+            state.setInt(state.getInt() * 31 + (int) value);
+        }
+        state.setByte((byte) (state.getByte() + value));
+        state.setFlag(!state.isFlag() || value < 0);
+    }
+
+    public static void passState(TestFlatState state, long value)
+    {
+        updateEveryField(state, value);
     }
 
     @Test

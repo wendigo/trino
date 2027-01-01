@@ -19,7 +19,7 @@ package io.trino.operator.aggregation.state;
  * their own default methods: a default shared through a common super-interface would see the
  * state classes of both at its accessor calls, which would turn megamorphic and stop inlining.
  */
-final class LongDecimalStateMath
+public final class LongDecimalStateMath
 {
     private LongDecimalStateMath() {}
 
@@ -27,7 +27,7 @@ final class LongDecimalStateMath
      * Returns the high half of the sum of two 128-bit values, wrapping around on overflow. The low
      * half of the sum is the sum of the low halves.
      */
-    static long addHigh(long leftHigh, long leftLow, long rightHigh, long rightLow)
+    public static long addHigh(long leftHigh, long leftLow, long rightHigh, long rightLow)
     {
         long sumLow = leftLow + rightLow;
         // carry out of the low halves without a branch, which random values would mispredict half the time
@@ -39,7 +39,7 @@ final class LongDecimalStateMath
      * Returns 1 if a 128-bit sum wrapped past the largest 128-bit value, -1 if past the smallest,
      * otherwise 0, from the high halves of the addends and of the sum.
      */
-    static long overflow(long leftHigh, long rightHigh, long sumHigh)
+    public static long overflow(long leftHigh, long rightHigh, long sumHigh)
     {
         // the sum wrapped when both addends have the same sign and the sum has the other; testing
         // the signs one by one would branch on the sign of each value, which random values mispredict

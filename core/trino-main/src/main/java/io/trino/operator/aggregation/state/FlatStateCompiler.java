@@ -49,6 +49,7 @@ import java.util.Optional;
 import static com.google.common.base.CaseFormat.LOWER_CAMEL;
 import static com.google.common.base.CaseFormat.UPPER_CAMEL;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantClass;
@@ -146,6 +147,24 @@ final class FlatStateCompiler
     {
         FlatViewClass view = new FlatViewClass("Flat" + stateInterface.getSimpleName() + "View", stateInterface, rarelyNonZeroFields);
         return view.viewClass(view.define(fields));
+    }
+
+    /**
+     * Returns the name of the method of a state interface that adds to a field kept outside the row, if it has one.
+     */
+    static Optional<String> pendingAdder(Class<? extends AccumulatorState> stateInterface, List<String> rarelyNonZeroFields)
+    {
+        return rarelyNonZeroFields.stream()
+                .filter(fieldName -> hasAdder(stateInterface, fieldName))
+                .map(fieldName -> "add" + fieldName)
+                .findFirst();
+    }
+
+    private static boolean hasAdder(Class<?> stateInterface, String fieldName)
+    {
+        return Arrays.stream(stateInterface.getMethods())
+                .filter(Method::isDefault)
+                .anyMatch(method -> method.getName().equals("add" + fieldName) && method.getReturnType() == void.class && Arrays.equals(method.getParameterTypes(), new Class<?>[] {long.class}));
     }
 
     /**
@@ -618,9 +637,6 @@ final class FlatStateCompiler
     private static final class FlatViewClass
             extends FlatClass
     {
-        private final FieldDefinition slabField;
-        private final FieldDefinition wideOffsetField;
-        private final FieldDefinition narrowOffsetField;
         // the fields a view adds to without the owner, see generateOwnerAccessors
         private final List<String> pendingAddFields = new ArrayList<>();
 
@@ -628,9 +644,7 @@ final class FlatStateCompiler
         {
             super(name, stateInterface);
 
-            slabField = definition().field("slab", byte[].class).access(PRIVATE, FINAL).build();
-            wideOffsetField = definition().field("wideOffset", int.class).access(PRIVATE, FINAL).build();
-            narrowOffsetField = definition().field("narrowOffset", int.class).access(PRIVATE, FINAL).build();
+            definition().superClass(FlatStateView.class);
 
             Parameter slab = arg("slab", byte[].class);
             Parameter wideOffset = arg("wideOffset", int.class);
@@ -639,10 +653,7 @@ final class FlatStateCompiler
             Parameter owner = arg("owner", GroupedAccumulatorState.class);
             MethodDefinition constructor = definition().constructor(slab, wideOffset, narrowOffset, groupId, owner).access(PUBLIC);
             CodeBlock.Builder constructorBody = constructor.body()
-                    .invokeSuperConstructor()
-                    .append(constructor.thisVariable().setField(slabField, slab))
-                    .append(constructor.thisVariable().setField(wideOffsetField, wideOffset))
-                    .append(constructor.thisVariable().setField(narrowOffsetField, narrowOffset));
+                    .invokeSuperConstructor(slab, wideOffset, narrowOffset);
 
             if (!rarelyNonZeroFields.isEmpty()) {
                 FieldDefinition groupIdField = definition().field("groupId", int.class).access(PRIVATE, FINAL).build();
@@ -681,18 +692,13 @@ final class FlatStateCompiler
         private void generateOwnerAccessors(Class<?> stateInterface, String fieldName, FieldDefinition ownerField, FieldDefinition groupIdField)
         {
             String adderName = "add" + fieldName;
-            boolean hasAdder = Arrays.stream(stateInterface.getMethods())
-                    .filter(Method::isDefault)
-                    .anyMatch(method -> method.getName().equals(adderName) && method.getReturnType() == void.class && Arrays.equals(method.getParameterTypes(), new Class<?>[] {long.class}));
-            Optional<FieldDefinition> pendingField = hasAdder
-                    ? Optional.of(definition().field("pending" + fieldName, long.class).access(PRIVATE).build())
-                    : Optional.empty();
+            boolean hasAdder = hasAdder(stateInterface, fieldName);
 
             MethodDefinition getter = definition().method("get" + fieldName, long.class).access(PUBLIC);
             BytecodeExpression getterOwner = getter.thisVariable().getField(ownerField);
             BytecodeExpression ownerValue = getterOwner.cast(stateInterface).invoke("get" + fieldName, long.class);
-            if (pendingField.isPresent()) {
-                ownerValue = ownerValue.add(getter.thisVariable().getField(pendingField.get()));
+            if (hasAdder) {
+                ownerValue = ownerValue.add(getter.thisVariable().getField(FlatStateView.class, "pending"));
             }
             getter.body()
                     .append(getterOwner.invoke("setGroupId", void.class, getter.thisVariable().getField(groupIdField)))
@@ -702,17 +708,18 @@ final class FlatStateCompiler
             MethodDefinition setter = definition().method("set" + fieldName, void.class, value).access(PUBLIC);
             BytecodeExpression setterOwner = setter.thisVariable().getField(ownerField);
             CodeBlock.Builder setterBody = setter.body();
-            if (pendingField.isPresent()) {
-                setterBody.append(setter.thisVariable().setField(pendingField.get(), constantLong(0)));
+            if (hasAdder) {
+                setterBody.append(setter.thisVariable().setField(FlatStateView.class, "pending", constantLong(0)));
             }
             setterBody
                     .append(setterOwner.invoke("setGroupId", void.class, setter.thisVariable().getField(groupIdField)))
                     .append(setterOwner.cast(stateInterface).invoke("set" + fieldName, void.class, value))
                     .ret();
 
-            if (pendingField.isEmpty()) {
+            if (!hasAdder) {
                 return;
             }
+            checkState(pendingAddFields.isEmpty(), "%s adds to more than one field that is almost always zero", stateInterface);
             pendingAddFields.add(fieldName);
 
             Parameter owner = arg("owner", GroupedAccumulatorState.class);
@@ -727,13 +734,13 @@ final class FlatStateCompiler
 
             Parameter addend = arg("addend", long.class);
             MethodDefinition adder = definition().method(adderName, void.class, addend).access(PUBLIC);
-            BytecodeExpression pending = adder.thisVariable().getField(pendingField.get());
+            BytecodeExpression pending = adder.thisVariable().getField(FlatStateView.class, "pending");
             adder.body()
-                    .append(adder.thisVariable().setField(pendingField.get(), pending.add(addend)))
+                    .append(adder.thisVariable().setField(FlatStateView.class, "pending", pending.add(addend)))
                     .ret();
 
             MethodDefinition pendingGetter = definition().method("pending" + fieldName, long.class).access(PUBLIC);
-            pendingGetter.body().ret(pendingGetter.thisVariable().getField(pendingField.get()));
+            pendingGetter.body().ret(pendingGetter.thisVariable().getField(FlatStateView.class, "pending"));
         }
 
         /**
@@ -822,12 +829,12 @@ final class FlatStateCompiler
 
         private BytecodeExpression slab(BytecodeExpression thisVariable)
         {
-            return thisVariable.getField(slabField);
+            return thisVariable.getField(FlatStateView.class, "slab");
         }
 
         private BytecodeExpression fieldOffset(BytecodeExpression thisVariable, FlatStateField field)
         {
-            BytecodeExpression partOffset = thisVariable.getField(field.wide() ? wideOffsetField : narrowOffsetField);
+            BytecodeExpression partOffset = thisVariable.getField(FlatStateView.class, field.wide() ? "wideOffset" : "narrowOffset");
             if (field.offset() == 0) {
                 return partOffset;
             }
