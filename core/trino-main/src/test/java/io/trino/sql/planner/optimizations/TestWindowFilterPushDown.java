@@ -248,6 +248,30 @@ public class TestWindowFilterPushDown
     }
 
     @Test
+    public void testFilterAboveWindowsWithSameSpecification()
+    {
+        // one merged window sorts once and keeps the order of peer rows the same for both functions
+        assertPlanWithSession(
+                """
+                SELECT *
+                FROM (
+                    SELECT
+                        count(*) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS UNBOUNDED PRECEDING) AS running_count,
+                        row_number() OVER (PARTITION BY suppkey ORDER BY orderkey) AS ranking
+                    FROM lineitem)
+                WHERE ranking < 10
+                """,
+                optimizeTopNRanking(true),
+                true,
+                anyTree(
+                        node(FilterNode.class,
+                                project(
+                                        node(WindowNode.class,
+                                                anyTree(
+                                                        tableScan("lineitem")))))));
+    }
+
+    @Test
     public void testFilterAboveRowNumber()
     {
         // remove subplan if predicate on row number symbol can't be satisfied
